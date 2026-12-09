@@ -351,7 +351,7 @@ export default {
 						let 订阅内容 = '';
 						if (订阅类型 === 'mixed') {
 							const TLS分片参数 = config_JSON.TLS分片 == 'Shadowrocket' ? `&fragment=${encodeURIComponent('1,40-60,30-50,tlshello')}` : config_JSON.TLS分片 == 'Happ' ? `&fragment=${encodeURIComponent('3,1,tlshello')}` : '';
-							let 完整优选IP = [], 其他节点LINK = '', 反代IP池 = [];
+							let 完整优选IP = [], 其他节点LINK = '', 反代IP池 = [], 优选源异常 = [];
 
 							if (!url.searchParams.has('sub') && config_JSON.优选订阅生成.local) { // 本地生成订阅
 								const 完整优选列表 = config_JSON.优选订阅生成.本地IP库.随机IP ? (
@@ -391,12 +391,20 @@ export default {
 								其他节点LINK = 合并其他节点数组.length > 0 ? 合并其他节点数组.join('\n') + '\n' : '';
 								const 优选API的IP = 请求优选API内容[0];
 								反代IP池 = 请求优选API内容[3] || [];
+								优选源异常 = 请求优选API内容[4] || [];
 								完整优选IP = [...new Set(优选IP.concat(优选API的IP))];
 							} else { // 优选订阅生成器
 								let 优选订阅生成器HOST = url.searchParams.get('sub') || config_JSON.优选订阅生成.SUB;
-								const [优选生成器IP数组, 优选生成器其他节点] = await 获取优选订阅生成器数据(优选订阅生成器HOST, 本机标识头);
+								const [优选生成器IP数组, 优选生成器其他节点, 异常信息] = await 获取优选订阅生成器数据(优选订阅生成器HOST, 本机标识头);
+								if (异常信息) 优选源异常.push(异常信息);
 								完整优选IP = 完整优选IP.concat(优选生成器IP数组);
 								其他节点LINK += 优选生成器其他节点;
+							}
+							// 优选源有异常 => 插一个带异常原因的告警节点,用户在客户端节点列表里能直接看到;
+// 端口用 1(丢弃口)保证这个告警节点永远不会误连上,不影响其他可用节点
+							if (优选源异常.length) {
+								console.error('[订阅优选源异常]', 优选源异常.join(' | '));
+								完整优选IP.unshift(`127.0.0.1:1#⚠️优选源异常(${优选源异常.length}个):` + 优选源异常.join('; ').slice(0, 200));
 							}
 							const ECHLINK参数 = config_JSON.ECH ? `&ech=${encodeURIComponent((config_JSON.ECHConfig.SNI ? config_JSON.ECHConfig.SNI + '+' : '') + config_JSON.ECHConfig.DNS)}` : '';
 							const isLoonOrSurge = ua.includes('loon') || ua.includes('surge');
@@ -5917,30 +5925,38 @@ async function 整理成数组(内容) {
 }
 
 async function 获取优选订阅生成器数据(优选订阅生成器HOST, uid = "000000") {
-	let 优选IP = [], 其他节点LINK = '', 格式化HOST = 优选订阅生成器HOST.replace(/^sub:\/\//i, 'https://').split('#')[0].split('?')[0];
+	let 优选IP = [], 其他节点LINK = '';
+	let 格式化HOST = String(优选订阅生成器HOST || '').replace(/^sub:\/\//i, 'https://').split('#')[0].split('?')[0];
+	if (!格式化HOST) return [[], '', '优选订阅生成器未配置地址'];
 	if (!/^https?:\/\//i.test(格式化HOST)) 格式化HOST = `https://${格式化HOST}`;
 
 	try {
 		const url = new URL(格式化HOST);
 		格式化HOST = url.origin;
 	} catch (error) {
-		优选IP.push(`127.0.0.1:1234#${优选订阅生成器HOST}优选订阅生成器格式化异常:${error.message}`);
-		return [优选IP, 其他节点LINK];
+		return [[], '', `优选订阅生成器地址不合法:${优选订阅生成器HOST} ${error.message}`];
 	}
 
 	const 优选订阅生成器URL = `${格式化HOST}/sub?host=example.com&uuid=00000000-0000-4000-8000-000000000000`;
 
 	try {
 		const response = await fetch(优选订阅生成器URL, {
+			signal: AbortSignal.timeout(3000),
 			headers: { 'User-Agent': 汇聚订阅_UA + ' Uid/0x' + uid + ' Version/' + EDT_版本号 }
 		});
 
 		if (!response.ok) {
-			优选IP.push(`127.0.0.1:1234#${优选订阅生成器HOST}优选订阅生成器异常:${response.statusText}`);
-			return [优选IP, 其他节点LINK];
+			return [[], '', `优选订阅生成器请求失败:${优选订阅生成器HOST} HTTP ${response.status} ${response.statusText}`];
 		}
 
-		const 优选订阅生成器返回订阅内容 = atob(await response.text());
+		const 响应正文 = await response.text();
+		let 优选订阅生成器返回订阅内容;
+		try {
+			优选订阅生成器返回订阅内容 = atob(响应正文);
+		} catch {
+			// 上游返回的既不是 base64 也不是可用订阅(常见于上游已挂/返回错误页)
+			return [[], '', `优选订阅生成器返回内容无法解析:${优选订阅生成器HOST} 非 base64 内容(${响应正文.slice(0, 80).replace(/\s+/g, ' ')})`];
+		}
 		const 订阅行列表 = 优选订阅生成器返回订阅内容.includes('\r\n')
 			? 优选订阅生成器返回订阅内容.split('\r\n')
 			: 优选订阅生成器返回订阅内容.split('\n');
@@ -5960,16 +5976,20 @@ async function 获取优选订阅生成器数据(优选订阅生成器HOST, uid 
 				其他节点LINK += 行内容 + '\n';
 			}
 		}
+	// 上游返回 200 但没解析出任何内容,等同于不可用
+		if (!优选IP.length && !其他节点LINK.trim()) {
+			return [[], '', `优选订阅生成器返回空内容:${优选订阅生成器HOST}`];
+		}
 	} catch (error) {
-		优选IP.push(`127.0.0.1:1234#${优选订阅生成器HOST}优选订阅生成器异常:${error.message}`);
+		return [[], '', `优选订阅生成器请求失败:${优选订阅生成器HOST} ${error.name === 'TimeoutError' ? '超时(3s)' : error.message}`];
 	}
 
-	return [优选IP, 其他节点LINK];
+	return [优选IP, 其他节点LINK, ''];
 }
 
 async function 请求优选API(urls, 默认端口 = '443', uid = "000000", 超时时间 = 3000) {
-	if (!urls?.length) return [[], [], [], []];
-	const results = new Set(), 反代IP池 = new Set();
+	if (!urls?.length) return [[], [], [], [], []];
+	const results = new Set(), 反代IP池 = new Set(), 优选源异常 = [];
 	let 订阅链接响应的明文LINK内容 = '', 需要订阅转换订阅URLs = [];
 	await Promise.allSettled(urls.map(async (url) => {
 		// 检查URL是否包含备注名
@@ -5979,7 +5999,8 @@ async function 请求优选API(urls, 默认端口 = '443', uid = "000000", 超�
 		const 优选IP作为反代IP = url.toLowerCase().includes('proxyip=true');
 		if (urlWithoutHash.toLowerCase().startsWith('sub://')) {
 			try {
-				const [优选IP, 其他节点LINK] = await 获取优选订阅生成器数据(urlWithoutHash, uid);
+				const [优选IP, 其他节点LINK, 异常信息] = await 获取优选订阅生成器数据(urlWithoutHash, uid);
+				if (异常信息) 优选源异常.push(异常信息);
 				// 处理第一个数组 - 优选IP
 				if (API备注名) {
 					for (const ip of 优选IP) {
@@ -6007,7 +6028,7 @@ async function 请求优选API(urls, 默认端口 = '443', uid = "000000", 超�
 				} else if (其他节点LINK && typeof 其他节点LINK === 'string') {
 					订阅链接响应的明文LINK内容 += 其他节点LINK;
 				}
-			} catch (e) { }
+			} catch (e) { 优选源异常.push(`优选订阅生成器处理失败:${urlWithoutHash} ${e.message}`); }
 			return;
 		}
 
@@ -6164,11 +6185,11 @@ async function 请求优选API(urls, 默认端口 = '443', uid = "000000", 超�
 					});
 				}
 			}
-		} catch (e) { }
+		} catch (e) { 优选源异常.push(`优选API请求失败:${urlWithoutHash} ${e.name === 'AbortError' ? `超时(${超时时间}ms)` : e.message}`); }
 	}));
 	// 将LINK内容转换为数组并去重
 	const LINK数组 = 订阅链接响应的明文LINK内容.trim() ? [...new Set(订阅链接响应的明文LINK内容.split(/\r?\n/).filter(line => line.trim() !== ''))] : [];
-	return [Array.from(results), LINK数组, 需要订阅转换订阅URLs, Array.from(反代IP池)];
+	return [Array.from(results), LINK数组, 需要订阅转换订阅URLs, Array.from(反代IP池), 优选源异常];
 }
 
 async function 反代参数获取(url, uuid, 默认反代IP = '', 默认反代兜底 = true) {
